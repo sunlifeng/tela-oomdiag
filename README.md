@@ -3,15 +3,15 @@
 This file documents **this local fork's** additions on top of upstream tela v0.6.1.
 Upstream [`README_TELA.md`](README_TELA.md) (1028 lines, sfumato-ai marketing + docs) is kept pristine.
 
-- **Source tree origin:** `/zeekr_data/build/tela-v0.6.1/tela-0.6.1-oomdiag/` on 103 (tegra-ubuntu), tarball-extracted (non-git). Downloaded to Windows via pscp 2026-12-30; `md5(tela-oomdiag.tar)=c0fc7a5b1364b28fbae4fe0377655b1f`.
-- **Pristine upstream reference** (NOT in this repo): `tela-0.6.1-clean/` on 103.
+- **Source tree origin:** `/zeekr_data/build/tela-v0.6.1/tela-0.6.1-oomdiag/` on a tegra-ubuntu compile host, tarball-extracted (non-git). Downloaded to Windows via pscp 2026-12-30; `md5(tela-oomdiag.tar)=c0fc7a5b1364b28fbae4fe0377655b1f`.
+- **Pristine upstream reference** (NOT in this repo): `tela-0.6.1-clean/` on the compile host.
 - **Full 22-stage optimization history:** [`E:\nfs_share\workflow\TELA-OPTIMIZATION-SUMMARY.md`](E:\nfs_share\workflow\TELA-OPTIMIZATION-SUMMARY.md) (vid_10 39.8s → config 2 22.29s, 44% faster; NVFP4 DiT 18.10s beats INT4 W4A4 26.66s by 32%).
-- **Build env:** 103 nerdctl + `whitesscott/l4t-jetpack:jp7.2.1-thor` container, CUDA 13.5 toolkit, `-DCMAKE_CUDA_ARCHITECTURES=110a -DTELA_NVFP4_TCGEN05_SM110A=ON`. 103 is **compile-only** (no GPU on host); unit tests run on 109.
-- **Runtime:** 109 = AGX Thor p3960-0010, sm_110a, 58 GB UMA, custom automotive kernel 6.1.119-rt45-prod-rt-tegra, cuda-compat-orin-13.5 forward-compat (native libcuda = CUDA 12.8, too old for 13.5).
+- **Build env:** nerdctl + `whitesscott/l4t-jetpack:jp7.2.1-thor` container, CUDA 13.5 toolkit, `-DCMAKE_CUDA_ARCHITECTURES=110a -DTELA_NVFP4_TCGEN05_SM110A=ON`. Compile is host-side (no GPU on the compile host); unit tests run on the Thor runtime host.
+- **Runtime:** AGX Thor p3960-0010, sm_110a, 58 GB UMA, custom automotive kernel 6.1.119-rt45-prod-rt-tegra, cuda-compat-orin-13.5 forward-compat (native libcuda = CUDA 12.8, too old for 13.5).
 
 ---
 
-## Production state (8767 on 109)
+## Production state (`:8767`)
 
 | Item | Value |
 |---|---|
@@ -35,7 +35,7 @@ tela.bulkprefetch serve --models /zeekr_data/feature/h3/int4 \
 
 ---
 
-## NVFP4 checkpoints on 109
+## NVFP4 checkpoints (runtime host)
 
 All under `/zeekr_data/feature/h3/`. Sizes verified 2026-12-30.
 
@@ -44,14 +44,14 @@ All under `/zeekr_data/feature/h3/`. Sizes verified 2026-12-30.
 | **ref2va-nvfp4** | `ref2va-nvfp4/minimax-h3-ref2va-nvfp4.safetensors` | 12,827,373,912 (12.83 GB) | `5f0bf66c` | **8767 production** — supports `--ref` character locking / multi-ref fusion (novel2video character consistency) | ✅ live |
 | fl2va-nvfp4 | `nvfp4/diffusion_models/minimax-h3-fl2va-nvfp4.safetensors` | ~12.83 GB | — | Rollback target (config 2 ceiling baseline). Same architecture as ref2va when no `--ref` supplied (ref cross-attn layers inert, +0 cost). | 🅿️ rollback |
 | minimax-h3-image-nvfp4 | `image-nvfp4/minimax-h3-image-nvfp4.safetensors` | 12,831,826,776 (12.83 GB) | — | True path-A H3-Image T2I (16.82 MP, 6-step PDD, 2D Image VAE, no patch seams) | ⏸️ ckpt downloaded; 2D Image VAE incomplete (see VAE table) |
-| hybrid C1 (b25-49) | `hybrid-quantize/minimax_h3_hybrid_b25-49-nvfp4-c1.safetensors` | ~12 GB | — | Hybrid FL2VA-base + Ref2VA-adaln (blocks 25-49) merge experiment; proven format+render-viable but 109-resource-capped | 🅿️ parked (not lost) |
+| hybrid C1 (b25-49) | `hybrid-quantize/minimax_h3_hybrid_b25-49-nvfp4-c1.safetensors` | ~12 GB | — | Hybrid FL2VA-base + Ref2VA-adaln (blocks 25-49) merge experiment; proven format+render-viable but runtime-host-resource-capped | 🅿️ parked (not lost) |
 
-**Decommissioned (NOT on 109, cold backup only):**
-- `minimax-h3-fl2va-int4.safetensors` (11.77 GB) — INT4 W4A4 weights for the old 8766 path. Owner directive "如果nvfp4 可以正常生产视频就不回int4了" → 8766 INT4 W4A4 decommissioned; fl2va-int4 backed up to `E:\nfs_share\backups\` on Windows, deleted on 109.
+**Decommissioned (NOT on the runtime host, cold backup only):**
+- `minimax-h3-fl2va-int4.safetensors` (11.77 GB) — INT4 W4A4 weights for the old 8766 path. Owner directive "如果nvfp4 可以正常生产视频就不回int4了" → 8766 INT4 W4A4 decommissioned; fl2va-int4 backed up to `E:\nfs_share\backups\` on Windows, deleted from the runtime host.
 
 ---
 
-## LoRAs on 109
+## LoRAs (runtime host)
 
 All real files at `/zeekr_data/feature/h3/nvfp4/loras/` (canonical), symlinked into serve roots as needed. tela LoRA loading rules: **NVFP4/W4A8 → `:branch`** (folding into 4-bit requantizes delta away); **INT8/BF16 → `:fold`** (0 ms runtime). Per-request via HTTP body `"lora":"<file>:<strength>:<mode>"` — no serve restart needed for A/B testing.
 
@@ -71,7 +71,7 @@ All real files at `/zeekr_data/feature/h3/nvfp4/loras/` (canonical), symlinked i
 
 ---
 
-## VAEs on 109
+## VAEs (runtime host)
 
 | VAE | Path | Size | Role |
 |---|---|---|---|
@@ -80,7 +80,7 @@ All real files at `/zeekr_data/feature/h3/nvfp4/loras/` (canonical), symlinked i
 | minimax_h3_audio_vae_fp32 | `int4/vae/` + `nvfp4/vae/` | 605 MB | BigVGAN FP32, sub-second audio decode |
 | ostris_h3_image_vae_fp16 | `image-nvfp4/` | **0 bytes (download failed, wget rc=1)** | 2D Image VAE for true H3-Image path-A (16.82 MP, no patch seams) — **needs re-download** |
 
-**Implication:** 109 has NO working 2D Image VAE. `/v1/images/generations` on ref2va-nvfp4/fl2va-nvfp4 decodes single frame via 3D Video VAE fallback — skill `t2i.md` warns "3D Video VAE decoder creates visible 16-pixel patch seams on high-resolution stills" (≥8 MP risk).
+**Implication:** the runtime host has NO working 2D Image VAE. `/v1/images/generations` on ref2va-nvfp4/fl2va-nvfp4 decodes single frame via 3D Video VAE fallback — skill `t2i.md` warns "3D Video VAE decoder creates visible 16-pixel patch seams on high-resolution stills" (≥8 MP risk).
 
 ---
 
@@ -97,7 +97,7 @@ CLI: `--lora <file>:<strength>:<mode>`; HTTP body: `"lora":"<file>:<strength>:<m
 
 ---
 
-## Disk state (109, /zeekr_data)
+## Disk state (/zeekr_data)
 
 - **2.4 GB free** (96 GB used of 104 GB, 98%) — very tight.
 - H3-Image 2D VAE re-download (1.09 GB) fits but leaves <1.5 GB margin.
@@ -112,4 +112,4 @@ CLI: `--lora <file>:<strength>:<mode>`; HTTP body: `"lora":"<file>:<strength>:<m
 - `native/src/kernels/linear/nvfp4_gemm_120a.cu` — tcgen05 NVFP4 kernel main battlefield; 31 `.bak_*` patch-history files alongside (roofline → pipeline → cta2 v1/v2/v3 → evict_last → l2pre → config4 → sf_diag …) preserve the optimization lineage.
 - Git history of this repo (commit `9a81a9f` initial import, `f365567` TMA cleanup) preserves the deleted Hermes dev artifacts (patch scripts, test kernels, PR #565 patch files) as recoverable history if ever needed.
 
-**Note on cleanup:** repo-root Hermes dev辅助文件 (TMA investigation, cta_group::2 experiment, kernel patch/revert scripts, build/run helpers, diagnostics) were removed in later commits as dead-end or already-applied. The tela upstream tree (`native/`, `scripts/`, `skills/`, `comfyui/`, `docs/`, `tools/`, upstream root files) is untouched. PR #565 (p1+p2+p3) is applied to `native/` sources; pre-patch state preserved in `.bak_*` files and as `tela.bulkprefetch-pre565` binary on 109. Full optimization narrative lives in the external TELA-OPTIMIZATION-SUMMARY.md.
+**Note on cleanup:** repo-root Hermes dev辅助文件 (TMA investigation, cta_group::2 experiment, kernel patch/revert scripts, build/run helpers, diagnostics) were removed in later commits as dead-end or already-applied. The tela upstream tree (`native/`, `scripts/`, `skills/`, `comfyui/`, `docs/`, `tools/`, upstream root files) is untouched. PR #565 (p1+p2+p3) is applied to `native/` sources; pre-patch state preserved in `.bak_*` files and as `tela.bulkprefetch-pre565` binary on the runtime host. Full optimization narrative lives in the external TELA-OPTIMIZATION-SUMMARY.md.
