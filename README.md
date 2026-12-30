@@ -6,6 +6,9 @@
   </picture>
 </p>
 
+<!-- LOCAL FORK ADDITION (tela-oomdiag / Hermes dev overlay) — not upstream. -->
+<p align="center"><em>This is the patched <strong>tela-0.6.1-oomdiag</strong> fork (PR #565 + tcgen05 kernel optimization history for AGX Thor sm_110a). Dev asset docs (NVFP4 checkpoints, LoRAs, VAEs, production state) are in <a href="README-DEV.md"><b>README-DEV.md</b></a>. Upstream tela docs below are unchanged.</em></p>
+
 <h3 align="center">
 Bare-metal C++20 and CUDA inference for MiniMax-H3 video &amp; audio, Ideogram 4.6 image editing, and 2D/3D upscaling
 </h3>
