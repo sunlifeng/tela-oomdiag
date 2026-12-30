@@ -108,9 +108,8 @@ CLI: `--lora <file>:<strength>:<mode>`; HTTP body: `"lora":"<file>:<strength>:<m
 
 ## See also
 
-- [`INITIAL_COMMIT_MSG.txt`](INITIAL_COMMIT_MSG.txt) — full file inventory + patch history lineage (36 `.bak_*` files).
 - `E:\nfs_share\workflow\TELA-OPTIMIZATION-SUMMARY.md` — 22-stage optimization history (vid_10 → config 2 ceiling).
-- `native/src/kernels/linear/nvfp4_gemm_120a.cu` — tcgen05 NVFP4 kernel main battlefield (30+ `.bak_*` patch history files alongside).
-- `p1.patch` / `p2.patch` / `p3.patch` / `apply_pr565.sh` — PR #565 patches (p1 = THE ref-loading deadlock fix).
-- `patch_*.py` / `revert_*.py` / `e{1,2,4,5}_*.py` — Hermes kernel patch/diagnostic scripts.
-- `test_cta2*.cu` — cta_group::2 standalone test kernels (dead-end, kept as history).
+- `native/src/kernels/linear/nvfp4_gemm_120a.cu` — tcgen05 NVFP4 kernel main battlefield; 31 `.bak_*` patch-history files alongside (roofline → pipeline → cta2 v1/v2/v3 → evict_last → l2pre → config4 → sf_diag …) preserve the optimization lineage.
+- Git history of this repo (commit `9a81a9f` initial import, `f365567` TMA cleanup) preserves the deleted Hermes dev artifacts (patch scripts, test kernels, PR #565 patch files) as recoverable history if ever needed.
+
+**Note on cleanup:** repo-root Hermes dev辅助文件 (TMA investigation, cta_group::2 experiment, kernel patch/revert scripts, build/run helpers, diagnostics) were removed in later commits as dead-end or already-applied. The tela upstream tree (`native/`, `scripts/`, `skills/`, `comfyui/`, `docs/`, `tools/`, upstream root files) is untouched. PR #565 (p1+p2+p3) is applied to `native/` sources; pre-patch state preserved in `.bak_*` files and as `tela.bulkprefetch-pre565` binary on 109. Full optimization narrative lives in the external TELA-OPTIMIZATION-SUMMARY.md.
