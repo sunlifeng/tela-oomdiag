@@ -113,4 +113,4 @@ CLI: `--lora <file>:<strength>:<mode>`; HTTP body: `"lora":"<file>:<strength>:<m
 - `native/src/kernels/linear/nvfp4_gemm_120a.cu` — tcgen05 NVFP4 kernel main battlefield (30+ `.bak_*` patch history files alongside).
 - `p1.patch` / `p2.patch` / `p3.patch` / `apply_pr565.sh` — PR #565 patches (p1 = THE ref-loading deadlock fix).
 - `patch_*.py` / `revert_*.py` / `e{1,2,4,5}_*.py` — Hermes kernel patch/diagnostic scripts.
-- `test_*.cu` / `tma_runtime_test*.cu` — TMA / cta_group::2 standalone test kernels (dead-ends, kept as history).
+- `test_cta2*.cu` — cta_group::2 standalone test kernels (dead-end, kept as history).
