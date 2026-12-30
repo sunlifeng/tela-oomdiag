@@ -1,0 +1,304 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 28,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "dev",
+      "displayName": "RTX 3090 + RTX 4090 + RTX 5090 (sm_86, sm_89, sm_120) with tests: the gate build",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CUDA_ARCHITECTURES": "86;89;120",
+        "TELA_TESTS": "ON"
+      }
+    },
+    {
+      "name": "sm80",
+      "inherits": "dev",
+      "displayName": "A100 only (sm_80)",
+      "cacheVariables": {
+        "CMAKE_CUDA_ARCHITECTURES": "80"
+      }
+    },
+    {
+      "name": "sm86",
+      "inherits": "dev",
+      "displayName": "RTX 3090 only (fast inner loop)",
+      "cacheVariables": {
+        "CMAKE_CUDA_ARCHITECTURES": "86"
+      }
+    },
+    {
+      "name": "sm89",
+      "inherits": "dev",
+      "displayName": "RTX 4090 only (fast inner loop)",
+      "cacheVariables": {
+        "CMAKE_CUDA_ARCHITECTURES": "89"
+      }
+    },
+    {
+      "name": "sm120",
+      "inherits": "dev",
+      "displayName": "RTX 5090 only (sm_120)",
+      "cacheVariables": {
+        "CMAKE_CUDA_ARCHITECTURES": "120"
+      }
+    },
+    {
+      "name": "sm121",
+      "inherits": "dev",
+      "displayName": "DGX Spark GB10 only (sm_121, unified LPDDR5X)",
+      "cacheVariables": {
+        "CMAKE_CUDA_ARCHITECTURES": "121"
+      }
+    },
+    {
+      "name": "release",
+      "inherits": "dev",
+      "displayName": "Release build without tests (sm_86, sm_89, sm_120)",
+      "cacheVariables": {
+        "TELA_TESTS": "OFF"
+      }
+    },
+    {
+      "name": "cpu-tests",
+      "displayName": "CPU test suite (Release, single sm_86 arch)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CUDA_ARCHITECTURES": "86",
+        "TELA_TESTS": "ON"
+      }
+    },
+    {
+      "name": "cpu-asan",
+      "displayName": "CPU tests with ASan + LSan + UBSan",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_CUDA_ARCHITECTURES": "86",
+        "TELA_TESTS": "ON",
+        "TELA_SANITIZER": "asan"
+      }
+    },
+    {
+      "name": "cpu-tsan",
+      "displayName": "CPU tests with TSan",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_CUDA_ARCHITECTURES": "86",
+        "TELA_TESTS": "ON",
+        "TELA_SANITIZER": "tsan"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "dev",
+      "configurePreset": "dev"
+    },
+    {
+      "name": "sm80",
+      "configurePreset": "sm80"
+    },
+    {
+      "name": "sm86",
+      "configurePreset": "sm86"
+    },
+    {
+      "name": "sm89",
+      "configurePreset": "sm89"
+    },
+    {
+      "name": "sm120",
+      "configurePreset": "sm120"
+    },
+    {
+      "name": "sm121",
+      "configurePreset": "sm121"
+    },
+    {
+      "name": "release",
+      "configurePreset": "release"
+    },
+    {
+      "name": "cpu-tests",
+      "configurePreset": "cpu-tests",
+      "targets": [
+        "tela_cpu_tests"
+      ]
+    },
+    {
+      "name": "cpu-asan",
+      "configurePreset": "cpu-asan",
+      "targets": [
+        "tela_cpu_tests"
+      ]
+    },
+    {
+      "name": "cpu-tsan",
+      "configurePreset": "cpu-tsan",
+      "targets": [
+        "tela_cpu_tests"
+      ]
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "dev",
+      "configurePreset": "dev",
+      "execution": {
+        "jobs": 4
+      },
+      "output": {
+        "outputOnFailure": true
+      },
+      "environment": {
+        "CUDA_VISIBLE_DEVICES": ""
+      },
+      "displayName": "CPU tests only: GPU tests (l0, l1) run inside a hold, through gpu-run or flock",
+      "filter": {
+        "include": {
+          "label": "cpu"
+        }
+      }
+    },
+    {
+      "name": "cpu-tests",
+      "configurePreset": "cpu-tests",
+      "execution": {
+        "jobs": 4
+      },
+      "output": {
+        "outputOnFailure": true
+      },
+      "environment": {
+        "CUDA_VISIBLE_DEVICES": ""
+      },
+      "filter": {
+        "include": {
+          "label": "cpu"
+        }
+      }
+    },
+    {
+      "name": "cpu-asan",
+      "configurePreset": "cpu-asan",
+      "execution": {
+        "jobs": 4
+      },
+      "output": {
+        "outputOnFailure": true
+      },
+      "environment": {
+        "CUDA_VISIBLE_DEVICES": "",
+        "ASAN_OPTIONS": "detect_leaks=1:protect_shadow_gap=0:detect_stack_use_after_return=1:strict_string_checks=1:halt_on_error=1",
+        "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1",
+        "LSAN_OPTIONS": "suppressions=${sourceDir}/../scripts/lsan.supp"
+      },
+      "filter": {
+        "include": {
+          "label": "cpu"
+        }
+      }
+    },
+    {
+      "name": "cpu-tsan",
+      "configurePreset": "cpu-tsan",
+      "execution": {
+        "jobs": 4
+      },
+      "output": {
+        "outputOnFailure": true
+      },
+      "environment": {
+        "CUDA_VISIBLE_DEVICES": "",
+        "TSAN_OPTIONS": "halt_on_error=1:second_deadlock_stack=1"
+      },
+      "filter": {
+        "include": {
+          "label": "cpu"
+        }
+      }
+    }
+  ],
+  "workflowPresets": [
+    {
+      "name": "dev",
+      "steps": [
+        {
+          "type": "configure",
+          "name": "dev"
+        },
+        {
+          "type": "build",
+          "name": "dev"
+        },
+        {
+          "type": "test",
+          "name": "dev"
+        }
+      ]
+    },
+    {
+      "name": "cpu-tests",
+      "steps": [
+        {
+          "type": "configure",
+          "name": "cpu-tests"
+        },
+        {
+          "type": "build",
+          "name": "cpu-tests"
+        },
+        {
+          "type": "test",
+          "name": "cpu-tests"
+        }
+      ]
+    },
+    {
+      "name": "cpu-asan",
+      "steps": [
+        {
+          "type": "configure",
+          "name": "cpu-asan"
+        },
+        {
+          "type": "build",
+          "name": "cpu-asan"
+        },
+        {
+          "type": "test",
+          "name": "cpu-asan"
+        }
+      ]
+    },
+    {
+      "name": "cpu-tsan",
+      "steps": [
+        {
+          "type": "configure",
+          "name": "cpu-tsan"
+        },
+        {
+          "type": "build",
+          "name": "cpu-tsan"
+        },
+        {
+          "type": "test",
+          "name": "cpu-tsan"
+        }
+      ]
+    }
+  ]
+}

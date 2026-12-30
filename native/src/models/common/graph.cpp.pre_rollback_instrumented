@@ -1,0 +1,106 @@
+#include "models/common/graph.h"
+
+#include "core/capacity.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+
+namespace tela::model::detail {
+
+bool is_capture_exception(const std::exception& e) noexcept {
+  const char* msg = e.what();
+  return msg && (std::strstr(msg, "Capture") != nullptr || std::strstr(msg, "capture") != nullptr);
+}
+
+cudaError_t instantiate_graph(cudaGraphExec_t* out_exec, cudaGraph_t graph, cudaStream_t stream) noexcept {
+  if (out_exec) *out_exec = nullptr;
+  int dev = -1;
+  if (cudaGetDevice(&dev) != cudaSuccess) { (void)cudaGetLastError(); return cudaGraphInstantiate(out_exec, graph, 0); }
+  cudaError_t inst_err = cudaErrorUnknown;
+  auto destroy_exec = [&]() noexcept { if (out_exec && *out_exec) { cudaGraphExecDestroy(*out_exec); *out_exec = nullptr; } };
+  try {
+    cuda::memory_ledger().opaque([stream] { gpu::sync_setup(stream); }, cuda::observe_memory,
+                                 [&] { inst_err = cudaGraphInstantiate(out_exec, graph, 0); },
+                                 admission::Resource{admission::ResourceKind::device, dev});
+  } catch (const admission::Exhausted&) { destroy_exec(); return cudaErrorMemoryAllocation; }
+  catch (...) {
+    destroy_exec();
+    const cudaError_t last = cudaGetLastError();
+    return inst_err == cudaSuccess ? (last == cudaSuccess ? cudaErrorUnknown : last) : inst_err;
+  }
+  return inst_err;
+}
+
+void trim_graph_mem_pool(cudaStream_t stream) noexcept {
+  int dev = -1;
+  if (cudaGetDevice(&dev) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return;
+  }
+  if (stream) gpu::drain_teardown(stream);
+  if (cudaDeviceGraphMemTrim(dev) != cudaSuccess) (void)cudaGetLastError();
+}
+
+void debug_dump_graph_nodes(cudaGraph_t graph, std::size_t node_count) noexcept {
+  // Gated by TELA_DEBUG_GRAPH_NODES env var. Zero behavior when unset.
+  // Pure observation: enumerates the freshly captured graph's nodes by type
+  // (kernel/memcpy/memset/event/barrier) and groups kernel nodes by function
+  // pointer, to diagnose which nodes are essential vs potentially removable.
+  if (!std::getenv("TELA_DEBUG_GRAPH_NODES")) return;
+  if (graph == nullptr || node_count == 0) return;
+
+  std::vector<cudaGraphNode_t> nodes(node_count);
+  std::size_t actual = node_count;
+  if (cudaGraphGetNodes(graph, nodes.data(), &actual) != cudaSuccess || actual != node_count) {
+    (void)cudaGetLastError();
+    return;
+  }
+
+  int n_kernel = 0, n_memcpy = 0, n_memset = 0, n_host = 0, n_graph = 0, n_empty = 0;
+  int n_event_record = 0, n_wait_event = 0, n_other = 0;
+  std::map<void*, int> kernel_funcs;  // function pointer -> node count
+
+  for (std::size_t i = 0; i < actual; ++i) {
+    cudaGraphNodeType type = cudaGraphNodeTypeKernel;
+    if (cudaGraphNodeGetType(nodes[i], &type) != cudaSuccess) {
+      (void)cudaGetLastError();
+      ++n_other;
+      continue;
+    }
+    switch (type) {
+      case cudaGraphNodeTypeKernel: {
+        ++n_kernel;
+        cudaKernelNodeParams params{};
+        if (cudaGraphKernelNodeGetParams(nodes[i], &params) == cudaSuccess) {
+          ++kernel_funcs[params.func];
+        } else {
+          (void)cudaGetLastError();
+          ++kernel_funcs[nullptr];
+        }
+        break;
+      }
+      case cudaGraphNodeTypeMemcpy: ++n_memcpy; break;
+      case cudaGraphNodeTypeMemset: ++n_memset; break;
+      case cudaGraphNodeTypeHost: ++n_host; break;
+      case cudaGraphNodeTypeGraph: ++n_graph; break;
+      case cudaGraphNodeTypeEmpty: ++n_empty; break;
+      case cudaGraphNodeTypeWaitEvent: ++n_wait_event; break;
+      case cudaGraphNodeTypeEventRecord: ++n_event_record; break;
+      default: ++n_other; break;
+    }
+  }
+
+  std::fprintf(stderr,
+               "[GRAPH_NODES] total=%zu kernel=%d memcpy=%d memset=%d event_record=%d "
+               "wait_event=%d host=%d graph=%d empty=%d other=%d distinct_kernels=%zu\n",
+               node_count, n_kernel, n_memcpy, n_memset, n_event_record, n_wait_event, n_host,
+               n_graph, n_empty, n_other, kernel_funcs.size());
+  for (const auto& [func, count] : kernel_funcs) {
+    std::fprintf(stderr, "[GRAPH_NODES]   kernel func=%p count=%d\n", func, count);
+  }
+  std::fflush(stderr);
+}
+
+}

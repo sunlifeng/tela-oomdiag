@@ -1,0 +1,64 @@
+Initial import: tela v0.6.1-oomdiag source tree + Hermes dev patches
+
+Source: /zeekr_data/build/tela-v0.6.1/tela-0.6.1-oomdiag/ on 103 (tegra-ubuntu)
+Base: tela v0.6.1 tarball (non-git extracted; tela-0.6.1-clean is pristine ref, not included)
+Downloaded to Windows via pscp 2026-12-30, md5(tela-oomdiag.tar)=c0fc7a5b1364b28fbae4fe0377655b1f
+
+= What this tree IS =
+tela v0.6.1 upstream source (native/, scripts/, skills/, comfyui/, docs/, tools/, .github/)
+PLUS our dev artifacts at repo root:
+  - PR565 patches: p1.patch p2.patch p3.patch apply_pr565.sh
+    p1 = ledger-gate fix (THE ref-loading deadlock fix, http.cpp:251)
+    p2 = parallel video guides
+    p3 = unbounded parallel guides
+    (p4 skipped — conflicts with our skipevict patch)
+  - Kernel patch scripts (applied to native/src/kernels/linear/nvfp4_gemm_120a.cu etc.):
+    patch_evict_last_b.py   — evict_last B (THE -5.8% DiT win, sole driver)
+    patch_approach_a.py     — pdl_wait_fenced connection (no-op on top of evict_last B)
+    patch_prefetch_l2.py    — bulk_prefetch_l2 PTX (0% neutral; 6% gain is graph restructure)
+    patch_cta2.py / patch_cta2_v2.py / patch_cta2_v3_m256.py / fix_idesc_m256.py  — vid_20 cta_group::2 (DEAD, no oracle)
+    patch_fence_remove.py   — tcgen05.fence::after_thread_sync removal (0% on-device)
+    patch_l2persist.py      — L2 persist set-aside (REGRESSION +4.8%, reverted)
+  - Revert scripts: revert_approach_a.py revert_evict_last.py revert_prefetch.py revert_test.py
+  - vid_20 diagnostics: e1_soften_oracle.py e2_force_accum_false.py e4_cluster_barrier.py e5_sf_single_buffer.py
+  - TMA investigation test kernels (DEAD on 109, orin-compat traps, H2 likely):
+    test_tma_sm110a.cu test_tma_sm110a_v2.cu tma_compile_test.cu tma_runtime_test*.cu
+  - cta_group::2 probe kernels (DEAD, no CUTLASS oracle for mxf4nvf4 2x1SM):
+    test_cta2_sm110a.cu test_cta2_tmem_sm110a.cu
+  - Build/run scripts: build_*.sh run_*.sh (103 nerdctl container builds, 109 runtime)
+  - Standalone prefetch kernel (approach B, built-but-pure-overhead): prefetch.cu prefetch.cuh
+  - Driver/cuBLASLt enum probes: check_109_driver.sh check_cublaslt_*.sh check_fp4_enums_container.sh
+  - 103 deep probe: r0_deep_103_probe.sh ; spill checker: spill_check.sh
+
+= Patch history (36 .bak_* files, the lineage) =
+native/src/kernels/linear/nvfp4_gemm_120a.cu.{bak_a8soft_pre, bak_acc_pre, bak_approach_a,
+  bak_cta2pre, bak_cta2v2pre, bak_evict_last, bak_fence_pre, bak_l2pre, bak_l2pre_v2,
+  bak_m256pre, bak_pipeline_pre, bak_roofline_pre, bak_tcgen05_diag_v5..diag5_v5,
+  bak_tcgen05_elect_v5err, bak_tcgen05_epi256_v5, bak_tcgen05_mbar{align,all,imm,low}_v5,
+  bak_tcgen05_order_v5, bak_tcgen05_picosf_v4, bak_tcgen05_prediagclean_v5,
+  bak_tcgen05_sfswz_v5, bak_tcgen05_sf_v1, bak_tcgen05_sync_v2, bak_tcgen05_warpchunk_v3,
+  config1-bak, config4-v2-bak}
+native/src/kernels/linear/nvfp4_quant_120a.cu.bak_bulkprefetch
+native/src/kernels/common/l2.cuh.bak_bulkprefetch
+native/src/models/common/graph.{cpp,h}.bak_debuggraphnodes
+native/src/models/h3/dit.cpp.bak_prefetch
+native/src/nn/linear.cpp.bak_before_qnorm_gating
+
+= Production state this tree backs =
+8767 on 109 (AGX Thor p3960-0010 sm_110a):
+  binary = tela.bulkprefetch md5 90306aac (this tree + PR565 p1+p2+p3 + bulkprefetch + skipevict)
+  ckpt   = minimax-h3-ref2va-nvfp4.safetensors (md5 5f0bf66c, 12827373912B)
+  config = config 2: 22.29s wall / 18.10s DiT / 850 graph nodes (109 ceiling)
+Rollback binary: tela.bulkprefetch-pre565 md5 29df3d3a (pre-PR565, skipevict only)
+
+= Build env (103, compile-only — no GPU on 103 host) =
+nerdctl + whitesscott/l4t-jetpack:jp7.2.1-thor container
+CUDA 13.5 toolkit, -DCMAKE_CUDA_ARCHITECTURES=110a -DTELA_NVFP4_TCGEN05_SM110A=ON
+build_tela.sh = ninja -C /work/tela-out/v061-oomdiag-tcgen05 -j 8
+Unit tests run on 109 (cuda-compat-orin-13.5 forward-compat, native libcuda too old for 13.5)
+
+= Red lines (103) =
+pico-qwen4 PID 730288 on :8000 — DO NOT STOP/RESTART (red line, owner's Qwen4-35B-A3B serve)
+tela-0.6.1-clean/ — pristine upstream ref, do not patch in place
+
+See E:\nfs_share\workflow\TELA-OPTIMIZATION-SUMMARY.md for the full 22-stage optimization history.

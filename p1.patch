@@ -1,0 +1,480 @@
+From e1b1e7625eea4c22db34fb406c25045a6c9320e6 Mon Sep 17 00:00:00 2001
+From: mangfufu <62043008+mangfufu@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 14:01:42 +0800
+Subject: [PATCH] fix(serve): load image and video references outside the
+ shared ledger gate
+
+Back the request's RAM grant before decoding so the RGB reader can refresh host memory. Credit each reader's reservation only in its ownership check and reconcile the ledger after cleanup. Cover mixed and failed requests as well as exact budget boundaries.
+---
+ native/apps/tela/render_spec.cpp              | 24 +++++---
+ native/apps/tela/render_spec.h                |  3 +-
+ native/apps/tela/serve/http.cpp               | 46 ++++++++++-----
+ native/apps/tela/serve/internal.h             |  3 +
+ native/src/engine/media.cpp                   | 21 ++++---
+ native/src/engine/media.h                     |  2 +
+ native/src/gpu/memory_plan.cpp                |  6 +-
+ native/src/gpu/memory_plan.h                  |  2 +-
+ native/src/gpu/profile.cpp                    |  6 +-
+ native/src/gpu/profile.h                      |  1 +
+ native/tests/cpu/core/host_ram_guard.cpp      | 25 ++++++++
+ .../cpu/serve/multirequest_media_matrix.cpp   | 58 +++++++++++++++++++
+ 12 files changed, 162 insertions(+), 35 deletions(-)
+
+diff --git a/native/apps/tela/render_spec.cpp b/native/apps/tela/render_spec.cpp
+index 869043d16..c907b4c9a 100644
+--- a/native/apps/tela/render_spec.cpp
++++ b/native/apps/tela/render_spec.cpp
+@@ -695,18 +695,23 @@ std::string prompt_refs_value(const RefBundle& refs) {
+   return out.empty() ? std::string("none") : out;
+ }
+ 
+-LoadedRefs load_refs(const RefBundle& refs, int max_clip_frames, double clip_target_fps) {
++static LoadedRefs load_refs_impl(const RefBundle& refs, int max_clip_frames, double clip_target_fps,
++                                 std::span<const std::size_t> reserved_rgb) {
++  if (!reserved_rgb.empty() && reserved_rgb.size() != refs.sheets.size() + refs.guides.size())
++    throw std::logic_error("reference reservation count mismatch");
++  std::size_t index = 0;
++  auto next_bytes = [&]() -> std::size_t { return reserved_rgb.empty() ? 0 : reserved_rgb[index++]; };
+   LoadedRefs out;
+-  for (const SheetRef& s : refs.sheets) out.sheets.push_back(engine::read_picture(s.path));
++  for (const SheetRef& s : refs.sheets) out.sheets.push_back(engine::read_reserved_picture(s.path, next_bytes()));
+   out.sheet_views = make_sheet_views(out.sheets, refs.sheets);
+   if (refs.guides.size() <= 1) {
+     for (const GuideRef& g : refs.guides)
+-      out.clips.push_back(engine::read_clip(g.path, max_clip_frames, clip_target_fps));
++      out.clips.push_back(engine::read_reserved_clip(g.path, max_clip_frames, clip_target_fps, next_bytes()));
+   } else {
+     std::vector<std::future<engine::Clip>> futs;
+     for (const GuideRef& g : refs.guides)
+-      futs.push_back(std::async(std::launch::async, [p = g.path, max_clip_frames, clip_target_fps] {
+-        return engine::read_clip(p, max_clip_frames, clip_target_fps);
++      futs.push_back(std::async(std::launch::async, [p = g.path, max_clip_frames, clip_target_fps, bytes = next_bytes()] {
++        return engine::read_reserved_clip(p, max_clip_frames, clip_target_fps, bytes);
+       }));
+     for (auto& f : futs) out.clips.push_back(f.get());
+   }
+@@ -716,8 +721,13 @@ LoadedRefs load_refs(const RefBundle& refs, int max_clip_frames, double clip_tar
+   return out;
+ }
+ 
+-LoadedRefs load_render_refs(const RefBundle& refs, int frames, double clip_target_fps) {
+-  try { return load_refs(refs, frames > 0 ? frames + 32 : 0, clip_target_fps); }
++LoadedRefs load_refs(const RefBundle& refs, int max_clip_frames, double clip_target_fps) {
++  return load_refs_impl(refs, max_clip_frames, clip_target_fps, {});
++}
++
++LoadedRefs load_render_refs(const RefBundle& refs, int frames, double clip_target_fps,
++                            std::span<const std::size_t> reserved_rgb) {
++  try { return load_refs_impl(refs, frames > 0 ? frames + 32 : 0, clip_target_fps, reserved_rgb); }
+   catch (const BadRequest&) { throw; }
+   catch (const std::exception& e) { throw BadRequest(e.what(), "refs"); }
+ }
+diff --git a/native/apps/tela/render_spec.h b/native/apps/tela/render_spec.h
+index 5c668b1eb..7283d6190 100644
+--- a/native/apps/tela/render_spec.h
++++ b/native/apps/tela/render_spec.h
+@@ -206,7 +206,8 @@ tela_inputs build_inputs(const std::vector<tela_video>& guides, const std::vecto
+ RefBundle parse_refs(const std::vector<std::string>& refs);
+ std::string prompt_refs_value(const RefBundle& refs);
+ LoadedRefs load_refs(const RefBundle& refs, int max_clip_frames, double clip_target_fps = 24.0);
+-LoadedRefs load_render_refs(const RefBundle& refs, int frames, double clip_target_fps = 24.0);
++LoadedRefs load_render_refs(const RefBundle& refs, int frames, double clip_target_fps = 24.0,
++                            std::span<const std::size_t> reserved_rgb = {});
+ void check_audio_ref_mode(std::size_t audio_ref_count, std::span<const std::string> opts);
+ void check_refs_exist(const RefBundle& refs, const std::string& prefix = {});
+ 
+diff --git a/native/apps/tela/serve/http.cpp b/native/apps/tela/serve/http.cpp
+index 33a4ec773..6efebeedf 100644
+--- a/native/apps/tela/serve/http.cpp
++++ b/native/apps/tela/serve/http.cpp
+@@ -166,16 +166,19 @@ struct ServerState {
+   std::mutex render_mu;
+ };
+ 
+-std::size_t estimate_refs_host_bytes(const RefBundle& refs, int frames, double clip_target_fps) {
++std::size_t estimate_refs_host_bytes(const RefBundle& refs, int frames, double clip_target_fps,
++                                     std::vector<std::size_t>& reserved_rgb) {
+   std::size_t total = 0;
+   std::error_code ec;
+   const int max_clip = frames > 0 ? frames + 32 : 0;
+   for (const SheetRef& s : refs.sheets) {
+     const auto sz = fs::file_size(s.path, ec);
+-    total = vram::sat_add(total, (!ec && sz > 0) ? std::max<std::size_t>(std::size_t(sz) * 4u, std::size_t(4) << 20)
+-                                                 : (std::size_t(4) << 20));
++    reserved_rgb.push_back((!ec && sz > 0) ? std::max<std::size_t>(std::size_t(sz) * 4u, std::size_t(4) << 20)
++                                           : (std::size_t(4) << 20));
++    total = vram::sat_add(total, reserved_rgb.back());
+   }
+   for (const GuideRef& g : refs.guides) {
++    reserved_rgb.push_back(0);
+     try {
+       const engine::ClipProbe p = engine::probe_clip(g.path);
+       const int exp_f = (max_clip > 0 && p.nb_frames > 0)
+@@ -183,7 +186,8 @@ std::size_t estimate_refs_host_bytes(const RefBundle& refs, int frames, double c
+                             : (p.nb_frames > 0 ? int(std::min<std::int64_t>(p.nb_frames, 4096)) : std::max(1, max_clip));
+       const double scale =
+           (clip_target_fps > 0.0 && p.fps > 0.0) ? std::min(std::max(1.0, p.fps / clip_target_fps), 64.0) : 1.0;
+-      total = vram::sat_add(total, os::checked_rgb_bytes(std::max(1, int(std::ceil(exp_f * scale))), p.height, p.width));
++      reserved_rgb.back() = os::checked_rgb_bytes(std::max(1, int(std::ceil(exp_f * scale))), p.height, p.width);
++      total = vram::sat_add(total, reserved_rgb.back());
+     } catch (...) {}
+   }
+   for (const fs::path& a : refs.audios) {
+@@ -238,20 +242,14 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
+   RefBundle eager_refs = refs;
+   if (pre_stream_source) eager_refs.guides.clear();
+   const double ref_fps = standalone_http_upscale ? 0.0 : 24.0;
+-  const std::size_t est_ref_bytes = estimate_refs_host_bytes(eager_refs, job.frames, ref_fps);
+   admission::Ledger::Grant ref_grant;
+   LoadedRefs media;
+-  ScopeGuard release_refs_grant([&] { ref_grant.teardown([&] { media = {}; }); });
+-  if (est_ref_bytes > 0) {
+-    try {
+-      ref_grant = cuda::reserve_host_ram(est_ref_bytes);
+-    } catch (const admission::Exhausted& ex) {
+-      throw BadRequest(std::string("host RAM budget exceeded while loading request refs: ") + ex.what(), "refs");
+-    }
+-    ref_grant.back([&] { media = load_render_refs(eager_refs, job.frames, ref_fps); });
+-  } else {
+-    media = load_render_refs(eager_refs, job.frames, ref_fps);
+-  }
++  ScopeGuard release_refs_grant([&] {
++    const bool charged = ref_grant.is_backed();
++    ref_grant.teardown([&] { media = {}; });
++    if (charged) cuda::refresh_host_memory();
++  });
++  media = serve_detail::load_request_refs(eager_refs, job.frames, ref_fps, ref_grant);
+   std::vector<std::string> eff = build_effective_options(st.policy, resolved_ckpt, target_family, job.options);
+   if (!job.preview.empty()) eff.push_back("preview=" + job.preview);
+   if (refs.has_prompt_refs()) eff.push_back("prompt-refs=" + prompt_refs_value(refs));
+@@ -376,6 +374,22 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
+ 
+ }
+ 
++LoadedRefs serve_detail::load_request_refs(const RefBundle& refs, int frames, double fps,
++                                           admission::Ledger::Grant& ref_grant) {
++  std::vector<std::size_t> reserved_rgb;
++  const std::size_t est_ref_bytes = estimate_refs_host_bytes(refs, frames, fps, reserved_rgb);
++  if (est_ref_bytes > 0) {
++    try {
++      ref_grant = cuda::reserve_host_ram(est_ref_bytes);
++    } catch (const admission::Exhausted& ex) {
++      throw BadRequest(std::string("host RAM budget exceeded while loading request refs: ") + ex.what(), "refs");
++    }
++    // Release the shared gate before RGB readers acquire it exclusively to refresh host memory.
++    ref_grant.back([] {});
++  }
++  return load_render_refs(refs, frames, fps, reserved_rgb);
++}
++
+ serve_detail::ServerCore::ServerCore(RenderBackend b, std::string h, int p, int workers)
+     : backend(std::move(b)), bind_host(std::move(h)), max_workers(std::max(2, workers)),
+       vram_loaded(!backend.start_free), last_idle_tp(steady_now()), default_model(backend.default_model) {
+diff --git a/native/apps/tela/serve/internal.h b/native/apps/tela/serve/internal.h
+index 8e76c05ce..de39eed6b 100644
+--- a/native/apps/tela/serve/internal.h
++++ b/native/apps/tela/serve/internal.h
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include "cli.h"
++#include "core/admission.h"
+ #include "serve.h"
+ #include "shots.h"
+ 
+@@ -29,6 +30,8 @@ namespace serve_detail {
+ 
+ using Clock = std::chrono::steady_clock;
+ 
++LoadedRefs load_request_refs(const RefBundle& refs, int frames, double fps, admission::Ledger::Grant& ref_grant);
++
+ struct ArtifactFile {
+   std::filesystem::path path;
+   std::uint64_t bytes = 0;
+diff --git a/native/src/engine/media.cpp b/native/src/engine/media.cpp
+index 9c888c3c9..130b97ac5 100644
+--- a/native/src/engine/media.cpp
++++ b/native/src/engine/media.cpp
+@@ -196,7 +196,7 @@ bool resample_clip_frames(std::vector<std::uint8_t>& source, int source_frames,
+ namespace {
+ 
+ std::vector<std::uint8_t> read_rgb(const fs::path& file, int width, int height, int* count,
+-                                   int max_source_frames = 0, std::int64_t expected_frames = 0) {
++                                   int max_source_frames, std::int64_t expected_frames, std::size_t reserved_bytes) {
+   const std::string u8 = parse::utf8_from_path(file);
+   const std::size_t frame_bytes = os::checked_rgb_bytes(1, height, width);
+   Args opts = {"-f", "rawvideo", "-pix_fmt", "rgb24"};
+@@ -206,7 +206,7 @@ std::vector<std::uint8_t> read_rgb(const fs::path& file, int width, int height,
+   std::vector<std::uint8_t> rgb;
+   if (expected_frames > 0 && expected_frames <= std::numeric_limits<int>::max()) {
+     const std::size_t est_bytes = os::checked_rgb_bytes(static_cast<int>(expected_frames), height, width);
+-    gpu::require_host_memory(est_bytes, "read_clip(" + parse::utf8_from_path(file.filename()) + ")");
++    gpu::require_host_memory(est_bytes, "read_clip(" + parse::utf8_from_path(file.filename()) + ")", reserved_bytes);
+     rgb.reserve(est_bytes);
+   }
+   std::vector<std::uint8_t> frame(frame_bytes);
+@@ -216,7 +216,8 @@ std::vector<std::uint8_t> read_rgb(const fs::path& file, int width, int height,
+     const std::size_t next_size = rgb.size() + frame_bytes;
+     if (next_size > checked_limit) {
+       const std::size_t target_cap = std::max(next_size, rgb.capacity() + std::max(frame_bytes, rgb.capacity() / 2));
+-      gpu::require_host_memory(target_cap, "read_clip(" + parse::utf8_from_path(file.filename()) + ")");
++      gpu::require_host_memory(target_cap, "read_clip(" + parse::utf8_from_path(file.filename()) + ")",
++                               reserved_bytes - std::min(reserved_bytes, rgb.capacity()));
+       checked_limit = target_cap;
+     }
+     rgb.insert(rgb.end(), frame.begin(), frame.end());
+@@ -345,6 +346,10 @@ void check_file(const fs::path& file, const char* what) {
+ }
+ 
+ Clip read_clip(const fs::path& video, int max_frames, double target_fps) {
++  return read_reserved_clip(video, max_frames, target_fps, 0);
++}
++
++Clip read_reserved_clip(const fs::path& video, int max_frames, double target_fps, std::size_t reserved_bytes) {
+   if (!std::isfinite(target_fps) || target_fps < 0.0) fail("target_fps must be finite and non-negative");
+   const ClipProbe info = probe_clip_stream(video);
+   const bool keep_native_fps = (target_fps == 0.0);
+@@ -355,7 +360,7 @@ Clip read_clip(const fs::path& video, int max_frames, double target_fps) {
+   if (src_limit > 0) expected_src = expected_src > 0 ? std::min<std::int64_t>(expected_src, src_limit) : src_limit;
+   if (expected_src > 0 && expected_src <= std::numeric_limits<int>::max()) {
+     gpu::require_host_memory(os::checked_rgb_bytes(static_cast<int>(expected_src), info.height, info.width),
+-                         "read_clip(" + parse::utf8_from_path(video.filename()) + ")");
++                             "read_clip(" + parse::utf8_from_path(video.filename()) + ")", reserved_bytes);
+   }
+ 
+   Clip clip;
+@@ -370,7 +375,7 @@ Clip read_clip(const fs::path& video, int max_frames, double target_fps) {
+   int source_frames = 0;
+   std::vector<std::uint8_t> source;
+   try {
+-    source = read_rgb(video, clip.width, clip.height, &source_frames, src_limit, expected_src);
++    source = read_rgb(video, clip.width, clip.height, &source_frames, src_limit, expected_src, reserved_bytes);
+   } catch (...) {
+     if (audio_fut.valid()) {
+       try {
+@@ -398,11 +403,13 @@ Clip read_clip(const fs::path& video, int max_frames, double target_fps) {
+   return clip;
+ }
+ 
+-Picture read_picture(const fs::path& image) {
++Picture read_picture(const fs::path& image) { return read_reserved_picture(image, 0); }
++
++Picture read_reserved_picture(const fs::path& image, std::size_t reserved_bytes) {
+   Picture picture;
+   std::tie(picture.width, picture.height) = probe_size(image);
+   int count = 0;
+-  picture.rgb = read_rgb(image, picture.width, picture.height, &count, 0, 1);
++  picture.rgb = read_rgb(image, picture.width, picture.height, &count, 0, 1, reserved_bytes);
+   if (count != 1) fail(parse::utf8_from_path(image) + " is not one picture");
+   return picture;
+ }
+diff --git a/native/src/engine/media.h b/native/src/engine/media.h
+index 0d175447b..834f55e6d 100644
+--- a/native/src/engine/media.h
++++ b/native/src/engine/media.h
+@@ -329,6 +329,8 @@ Clip read_clip(const std::filesystem::path& video, int max_frames = 0, double ta
+ // ffprobe fields, no decode
+ ClipProbe probe_clip(const std::filesystem::path& file);
+ Picture read_picture(const std::filesystem::path& image);
++Clip read_reserved_clip(const std::filesystem::path& video, int max_frames, double target_fps, std::size_t reserved_bytes);
++Picture read_reserved_picture(const std::filesystem::path& image, std::size_t reserved_bytes);
+ Pcm read_pcm(const std::filesystem::path& file);
+ ControlFrames fit_control_frames(const std::uint8_t* src_rgb, int src_frames, int src_w, int src_h,
+                                  int target_frames, int target_w, int target_h);
+diff --git a/native/src/gpu/memory_plan.cpp b/native/src/gpu/memory_plan.cpp
+index 6c9737b49..dcc80948e 100644
+--- a/native/src/gpu/memory_plan.cpp
++++ b/native/src/gpu/memory_plan.cpp
+@@ -253,7 +253,8 @@ Snapshot make_host_snapshot(const os::HostMemInfo& mem, std::size_t budget_cap_b
+ 
+ void verify_host_fit(std::size_t need_bytes, std::string_view label, const os::HostMemInfo& mem,
+                      std::size_t budget_cap_bytes, const Snapshot* live_snapshot,
+-                     std::optional<std::size_t> cgroup_avail_bytes, std::size_t process_rss_bytes) {
++                     std::optional<std::size_t> cgroup_avail_bytes, std::size_t process_rss_bytes,
++                     std::size_t reserved_bytes) {
+   if (need_bytes == 0 || mem.total_bytes == 0) return;
+   Snapshot snap = make_host_snapshot(mem, budget_cap_bytes, cgroup_avail_bytes, process_rss_bytes);
+   const std::size_t eff_avail = mem.effective_available_bytes(), reserve = snap.limits.front().account.floor_bytes;
+@@ -262,7 +263,8 @@ void verify_host_fit(std::size_t need_bytes, std::string_view label, const os::H
+       const auto it = std::ranges::find(live_snapshot->limits, lim.resource, &Limit::resource);
+       if (it == live_snapshot->limits.end() || !it->is_resolved) continue;
+       lim.account.floor_bytes = std::max(lim.account.floor_bytes, it->account.floor_bytes);
+-      lim.account.owned_bytes = it->account.owned_bytes, lim.account.pending_bytes = it->account.pending_bytes;
++      lim.account.owned_bytes = vram::sat_sub(it->account.owned_bytes, std::min(need_bytes, reserved_bytes));
++      lim.account.pending_bytes = it->account.pending_bytes;
+       lim.account.pending_owned_bytes = it->account.pending_owned_bytes;
+       lim.account.charged_bytes = it->account.charged_bytes, lim.account.returned_bytes = it->account.returned_bytes;
+       lim.account.observed_used_bytes = std::max(lim.account.observed_used_bytes, it->account.observed_used_bytes);
+diff --git a/native/src/gpu/memory_plan.h b/native/src/gpu/memory_plan.h
+index aeb48bbd8..476065073 100644
+--- a/native/src/gpu/memory_plan.h
++++ b/native/src/gpu/memory_plan.h
+@@ -97,6 +97,6 @@ struct EvictionPlan {
+ void verify_host_fit(std::size_t need_bytes, std::string_view label, const os::HostMemInfo& mem,
+                      std::size_t budget_cap_bytes = 0, const Snapshot* live_snapshot = nullptr,
+                      std::optional<std::size_t> cgroup_avail_bytes = std::nullopt,
+-                     std::size_t process_rss_bytes = 0);
++                     std::size_t process_rss_bytes = 0, std::size_t reserved_bytes = 0);
+ 
+ }  // namespace tela::gpu
+diff --git a/native/src/gpu/profile.cpp b/native/src/gpu/profile.cpp
+index 5be0946b8..c25cefdac 100644
+--- a/native/src/gpu/profile.cpp
++++ b/native/src/gpu/profile.cpp
+@@ -131,12 +131,16 @@ bool supported(attn::Path path, const Facts& facts) {
+ }
+ 
+ void require_host_memory(std::size_t need_bytes, std::string_view label) {
++  require_host_memory(need_bytes, label, 0);
++}
++
++void require_host_memory(std::size_t need_bytes, std::string_view label, std::size_t reserved_bytes) {
+   if (need_bytes == 0) return;
+   cuda::refresh_host_memory();
+   const os::HostCapacity cap = os::host_capacity();
+   const Snapshot live = snapshot_from_balance(cuda::memory_ledger().snapshot());
+   verify_host_fit(need_bytes, label, cap.memory, cap.budget_cap_bytes, &live, cap.cgroup_available_bytes,
+-                  os::process_private_rss_bytes());
++                  os::process_private_rss_bytes(), reserved_bytes);
+ }
+ 
+ }
+diff --git a/native/src/gpu/profile.h b/native/src/gpu/profile.h
+index 3a9d233ed..0499e921e 100644
+--- a/native/src/gpu/profile.h
++++ b/native/src/gpu/profile.h
+@@ -75,5 +75,6 @@ bool supported(linear::Path path, const Facts& facts);
+ bool supported(linear::Format format, linear::Path path, const Facts& facts);
+ bool supported(attn::Path path, const Facts& facts);
+ void require_host_memory(std::size_t need_bytes, std::string_view label);
++void require_host_memory(std::size_t need_bytes, std::string_view label, std::size_t reserved_bytes);
+ 
+ }
+diff --git a/native/tests/cpu/core/host_ram_guard.cpp b/native/tests/cpu/core/host_ram_guard.cpp
+index 068dac575..083098335 100644
+--- a/native/tests/cpu/core/host_ram_guard.cpp
++++ b/native/tests/cpu/core/host_ram_guard.cpp
+@@ -87,6 +87,30 @@ void test_headroom_and_synthetic_commit_cap() {
+           "formatted headroom must use max(owned, observed), expected '" + over_double + "' in: " + over);
+ }
+ 
++void test_backed_host_allocation() {
++  constexpr std::size_t MiB = std::size_t(1) << 20;
++  constexpr std::size_t bytes = 480 * MiB;
++  const os::HostMemInfo mem{8192 * MiB, 4096 * MiB, 4096 * MiB, 0};
++  const std::size_t cap = 1024 * MiB;
++  const std::size_t usable = cap - os::host_reserve_bytes(cap);
++  auto live = gpu::make_host_snapshot(mem, cap, mem.available_bytes);
++  for (auto& limit : live.limits) limit.account.owned_bytes = usable;
++  auto check_fit = [&](std::size_t reserved, std::size_t rss, std::size_t available) {
++    gpu::verify_host_fit(bytes, "reference", mem, cap, &live, available, rss, reserved);
++  };
++  const std::size_t rss = usable - bytes;
++  check_fit(bytes, rss, mem.available_bytes);
++  require(!error_of([&] { check_fit(bytes - 1, rss, mem.available_bytes); }).empty(),
++          "cannot use a different reference's reservation");
++  require(!error_of([&] { check_fit(bytes, rss + 1, mem.available_bytes); }).empty(),
++          "reservation cannot hide process RSS");
++  require(!error_of([&] { check_fit(bytes, rss, bytes - 1); }).empty(),
++          "reservation cannot increase physical cgroup headroom");
++  live.limits.front().account.pending_owned_bytes = 1;
++  require(!error_of([&] { check_fit(bytes, rss, mem.available_bytes); }).empty(),
++          "pending grants still count against the cap");
++}
++
+ void test_ram_budget_and_streaming_differential() {
+   check::ScratchDir scratch("host_ram_guard");
+   constexpr int w = 128, h = 128, frames = 20;
+@@ -131,6 +155,7 @@ int main() {
+   return check::run("host_ram_guard", [] {
+     test_checked_rgb_bytes_and_overflow();
+     test_headroom_and_synthetic_commit_cap();
++    test_backed_host_allocation();
+     test_ram_budget_and_streaming_differential();
+   });
+ }
+diff --git a/native/tests/cpu/serve/multirequest_media_matrix.cpp b/native/tests/cpu/serve/multirequest_media_matrix.cpp
+index 3e5369bbe..cd30f14a5 100644
+--- a/native/tests/cpu/serve/multirequest_media_matrix.cpp
++++ b/native/tests/cpu/serve/multirequest_media_matrix.cpp
+@@ -1,8 +1,11 @@
+ #include "common/test_support.h"
++#include "core/capacity.h"
++#include "core/check.h"
+ #include "core/os.h"
+ #include "core/parse.h"
+ #include "render_spec.h"
+ #include "serve.h"
++#include "serve/internal.h"
+ 
+ #include <httplib.h>
+ #include <nlohmann/json.hpp>
+@@ -103,6 +106,60 @@ struct InRenderReset {
+   }
+ };
+ 
++void test_request_ref_admission() {
++  const TempDir tmp("tela_request_refs");
++  const auto image = tmp.path() / "source.png";
++  const auto video = tmp.path() / "guide.mp4";
++  const auto broken = tmp.path() / "broken.png";
++  write_bytes(image, make_rgba_png(32, 32, 255));
++  write_bytes(broken, "invalid");
++  std::vector<std::uint8_t> rgb(os::checked_rgb_bytes(3, 64, 64), 42);
++  tela_outputs out{};
++  out.frames = rgb.data();
++  out.width = out.height = 64;
++  out.frame_count = 3;
++  engine::write_clip(out, video, {16, "yuv420p", "libx264", "ultrafast"}, 24.0);
++
++  auto load = [](const cli::RefBundle& refs) {
++    admission::Ledger::Grant grant;
++    cli::LoadedRefs media;
++    ScopeGuard release([&] { grant.teardown([&] { media = {}; }); });
++    media = cli::serve_detail::load_request_refs(refs, 3, 24.0, grant);
++    require(grant.is_backed(), "request owns the reservation while refs are live");
++    require(media.sheet_views.size() == refs.sheets.size() && media.guide_views.size() == refs.guides.size(),
++            "decoded all requested images and videos");
++    for (const auto& clip : media.clips) require(clip.count == 3, "decoded all guide frames");
++  };
++  const auto balance = [] {
++    cuda::refresh_host_memory();
++    auto& ledger = cuda::memory_ledger();
++    require(ledger.snapshot().healthy, "reference load must leave a healthy ledger");
++    return ledger.inspect({admission::ResourceKind::ram, 0})->account;
++  };
++  const auto before = balance();
++  cli::RefBundle refs;
++  refs.sheets.push_back({image});
++  load(refs);
++  refs.sheets.push_back({broken});
++  try {
++    load(refs);
++    require(false, "invalid second image must fail");
++  } catch (const cli::BadRequest& e) {
++    require(e.param == "refs" && std::string_view(e.what()).find("ledger") == std::string_view::npos,
++            "invalid image reported as media error");
++  }
++  refs.sheets.clear();
++  refs.guides.push_back({video});
++  load(refs);
++  refs.sheets.push_back({image});
++  load(refs);
++  refs.guides.push_back({video});
++  load(refs);
++  const auto after = balance();
++  require(before.owned_bytes == after.owned_bytes && before.pending_bytes == after.pending_bytes,
++          "successful and failed loads release their host reservations");
++}
++
+ void test_multirequest_media_matrix_100x() {
+   const TempDir tmp("tela_mr_media_matrix");
+   const fs::path work_dir = tmp.path() / "work";
+@@ -329,6 +386,7 @@ void test_multirequest_media_matrix_100x() {
+ }  // namespace
+ 
+ int main() {
++  test_request_ref_admission();
+   test_multirequest_media_matrix_100x();
+   return 0;
+ }
